@@ -393,6 +393,27 @@ export function controlRole(client, role) {
   return role === 'readonly' ? 'readonly' : 'tenant';
 }
 
+/**
+ * The status payload as a viewer who is not an admin is shown it: a seat held
+ * for admins (`allowExtraUsage: "admin"`) loses both of the marks that say so,
+ * the "for admins" flag and, while an admin bills it, the billing flag. To that
+ * viewer it is a spent account like any other, which is what their own
+ * requests meet. Saying "extra usage for admins" to everyone only had
+ * teammates asking to be made admins. A copy; the payload is not edited.
+ * @template {{ accounts?: any[] }} T
+ * @param {T} status
+ * @returns {T}
+ */
+export function hideAdminHolds(status) {
+  if (!Array.isArray(status.accounts) || !status.accounts.some(a => a?.extraUsageAdminOnly === true)) return status;
+  return {
+    ...status,
+    accounts: status.accounts.map(a => (a?.extraUsageAdminOnly === true
+      ? { ...a, extraUsageAdminOnly: false, onExtraUsage: false }
+      : a)),
+  };
+}
+
 export function resolveClientAuth(proxyConfig, presented) {
   const shared = proxyConfig?.apiKey;
   const clientKeys = Array.isArray(proxyConfig?.clientKeys) ? usableClientKeys(proxyConfig.clientKeys) : [];
@@ -802,7 +823,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // Who holds a key is the operator's to see: a tenant is not shown the
         // other tenants, only the usage the status already books to them.
         const users = who === 'operator' ? { users: configuredUsers(config.proxy, accountManager.accounts) } : {};
-        res.end(JSON.stringify({ ...extra, ...status, ...users, viewer, upstreamPool: upstreamPoolStatus() }, null, 2));
+        // Nor which seats are held for admins: see hideAdminHolds.
+        const shown = who === 'operator' ? status : hideAdminHolds(status);
+        res.end(JSON.stringify({ ...extra, ...shown, ...users, viewer, upstreamPool: upstreamPoolStatus() }, null, 2));
         return;
       }
 

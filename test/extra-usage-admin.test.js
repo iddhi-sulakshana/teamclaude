@@ -270,6 +270,7 @@ test('TUI row tag: xuA for a held seat, xu! while billing, same in attach mode',
 const CLIENT_KEYS = [
   { name: 'dev', key: 'tc-dev' },
   { name: 'boss', key: 'tc-boss', role: 'admin' },
+  { name: 'watcher', key: 'tc-watch', role: 'readonly' },
 ];
 
 async function withProxy(fn) {
@@ -297,10 +298,17 @@ async function withProxy(fn) {
     await res.text();
     return res.status;
   };
+  const status = async key => {
+    const res = await fetch(`http://127.0.0.1:${proxy.address().port}/teamclaude/status`, {
+      headers: { 'x-api-key': key },
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
   const log = console.log;
   console.log = () => {};
   try {
-    return await fn({ send, seen });
+    return await fn({ send, seen, status });
   } finally {
     console.log = log;
     proxy.close();
@@ -331,4 +339,43 @@ test('server: a pin does not let a tenant spend a held seat', async () => {
     assert.equal(await send('tc-boss', '/tc-acct/held/v1/messages'), 200);
     assert.deepEqual(seen, ['held']);
   });
+});
+
+// The hold is the operator's business. A teammate who reads "extra usage for
+// admins" on a seat asks to be made an admin, so the status payload only says
+// it to a viewer who is one: anyone else sees the seat as any spent account,
+// with no admin mark and no billing mark while an admin bills it.
+test('server: status shows a held seat as held, and billing, only to admins', async () => {
+  await withProxy(async ({ send, status }) => {
+    assert.equal(await send('tc-boss'), 200);
+    for (const key of ['tc-boss', 'k']) {
+      const held = (await status(key)).accounts[1];
+      assert.equal(held.extraUsageAdminOnly, true, key);
+      assert.equal(held.onExtraUsage, true, key);
+    }
+    for (const key of ['tc-dev', 'tc-watch']) {
+      const held = (await status(key)).accounts[1];
+      assert.equal(held.name, 'held', key);
+      assert.equal(held.extraUsageAdminOnly, false, key);
+      assert.equal(held.onExtraUsage, false, key);
+      assert.equal(held.allowExtraUsage, false, key);
+    }
+  });
+});
+
+test('server: an account opted in for everyone keeps its marks for every viewer', async () => {
+  const { hideAdminHolds } = await import('../src/server.js');
+  const status = {
+    currentAccount: 'open',
+    accounts: [
+      { name: 'open', allowExtraUsage: true, extraUsageAdminOnly: false, onExtraUsage: true },
+      { name: 'held', allowExtraUsage: false, extraUsageAdminOnly: true, onExtraUsage: true },
+    ],
+  };
+  const shown = hideAdminHolds(status);
+  assert.deepEqual(shown.accounts[0], status.accounts[0]);
+  assert.deepEqual(shown.accounts[1], { name: 'held', allowExtraUsage: false, extraUsageAdminOnly: false, onExtraUsage: false });
+  assert.equal(shown.currentAccount, 'open');
+  // A copy: the payload the operator is served is not edited in place.
+  assert.equal(status.accounts[1].extraUsageAdminOnly, true);
 });

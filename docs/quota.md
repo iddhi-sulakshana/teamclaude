@@ -239,6 +239,8 @@ Some seats have extra usage turned on at Anthropic that the team as a whole shou
 
 `teamclaude status` says `extra usage for admins` in the account header, the TUI row carries a yellow `xuA` tag, and the dashboard shows an `extra usage for admins` badge. While the seat bills, all three switch to the same billing marks as any other account (`xu!`, `on extra usage — billing`). The status payload carries `extraUsageAdminOnly: true`, and `allowExtraUsage` stays `false` for such a seat, so a consumer that reads `allowExtraUsage` as "anyone's traffic may bill this" stays right.
 
+**Only admins see any of this.** `GET /teamclaude/status` keeps both marks for an admin viewer (the same callers as above). Any other viewer, a client key with no role or with `"role": "readonly"`, gets `extraUsageAdminOnly: false` for the seat, and `onExtraUsage: false` even while an admin bills it. The dashboard, `teamclaude attach` and a remote `teamclaude status` all read that payload, so for that viewer the seat looks like any other spent account, which matches what their own requests get. Its monthly spend figure, read from upstream, still shows as it does for every seat.
+
 ## Third-party backend quota
 
 A [third-party backend account](accounts.md#third-party-backend-accounts) has no Anthropic quota, so its bars read `unknown`. Where the provider publishes a figure of its own, the probe reads it on the same schedule and status shows it:
