@@ -508,10 +508,13 @@ export function seatPauseFor(accounts, proxyConfig, name) {
 /**
  * What a paused user is told, wherever the refusal has a body to carry it.
  * @param {string} seat
+ * @param {boolean} [viaTelegram] the Telegram bot (telegram-bot.js) is on, so
+ *   the user can get their own link rather than ask an admin for one
  * @returns {string}
  */
-export function seatPausedMessage(seat) {
-  return `Your Claude seat (${seat}) needs a re-login, so your key is paused. Ask an admin for a sign-in link; your key turns back on by itself once you've signed in.`;
+export function seatPausedMessage(seat, viaTelegram = false) {
+  const how = viaTelegram ? 'Send /login to the bot in the Telegram group' : 'Ask an admin for a sign-in link';
+  return `Your Claude seat (${seat}) needs a re-login, so your key is paused. ${how}; your key turns back on by itself once you've signed in.`;
 }
 
 // Who the gates last found paused, by name, so the log says so once when a
@@ -700,7 +703,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           type: 'error',
-          error: { type: 'permission_error', message: seatPausedMessage(pausedBy) },
+          error: { type: 'permission_error', message: seatPausedMessage(pausedBy, config.proxy?.telegram?.enabled === true) },
         }));
         return;
       }
@@ -1839,7 +1842,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       const tunnelPausedBy = forcedClient ? pausedSeat(/** @type {any} */ (accountManager).accounts, /** @type {any} */ (config)?.proxy, forcedClient) : null;
       if (tunnelPausedBy) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: seatPausedMessage(tunnelPausedBy) } }));
+        res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: seatPausedMessage(tunnelPausedBy, /** @type {any} */ (config)?.proxy?.telegram?.enabled === true) } }));
         return;
       }
 

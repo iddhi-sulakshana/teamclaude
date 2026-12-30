@@ -184,6 +184,17 @@ test('a tenant or read-only key cannot change users', async () => {
   });
 });
 
+test('status never carries a telegramId', async () => {
+  const config = freshConfig();
+  config.proxy.clientKeys[1].telegramId = 987654321;
+  await withServer(config, liveHooks(config).hooks, async (port) => {
+    const res = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { 'x-api-key': PROXY_KEY } });
+    const body = await res.text();
+    assert.match(body, /"bob"/, 'the operator sees the user');
+    assert.doesNotMatch(body, /987654321|telegramId/);
+  });
+});
+
 test('status lists the users by name and role for an operator only, never their keys', async () => {
   const config = freshConfig();
   config.proxy.clientKeys.push({ name: 'bob', key: 'tc-bob-2' });
