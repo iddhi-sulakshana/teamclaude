@@ -47,6 +47,7 @@ import { QuotaHistory, HISTORY_SAMPLE_MS } from './quota-history.js';
 import { ClientQuotaTracker } from './quota-attribution.js';
 import { buildForecast } from './forecast-payload.js';
 import { ForecastExplainer } from './forecast-explain.js';
+import { AskRunner, askConfig } from './ask.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
@@ -61,6 +62,8 @@ import {
   DISTRIBUTE_MODES,
   removeRoute,
   setBucketThresholds,
+  setAskClient,
+  setAskEnabled,
   setDistribution,
   setProbeSeconds,
   setThreshold,
@@ -106,6 +109,13 @@ const THRESHOLD_USAGE = [
 ].join('\n');
 
 const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive>';
+
+const ASK_USAGE = [
+  'Usage: teamclaude ask                 (show the switch and the allowed keys)',
+  '       teamclaude ask on|off',
+  '       teamclaude ask allow <name>    (a proxy.clientKeys name)',
+  '       teamclaude ask deny <name>',
+].join('\n');
 
 const ROUTING_USAGE = [
   'Usage: teamclaude routing <account-name|email> [--check]      (show the account\'s routing; --check tests it)',
@@ -206,6 +216,10 @@ switch (command) {
     break;
   case 'distribute':
     await distributeCommand();
+    process.exit(0);
+    break;
+  case 'ask':
+    await askCommand();
     process.exit(0);
     break;
   case 'route':
@@ -468,6 +482,8 @@ async function serverCommand() {
       // what everyone else is served instead) changes on reload.
       config.proxy.adminOnlyModels = diskConfig.proxy.adminOnlyModels;
       config.proxy.adminOnlyEfforts = diskConfig.proxy.adminOnlyEfforts;
+      // Read per request: the switch and the allowed keys of /teamclaude/ask.
+      config.proxy.ask = diskConfig.proxy.ask;
       // The shared key is read per request too, so a rotated key on disk
       // takes effect on reload the same way.
       config.proxy.apiKey = diskConfig.proxy.apiKey;
@@ -857,6 +873,9 @@ async function serverCommand() {
   });
   const explainer = new ForecastExplainer({ port, fallbackKey: () => config.proxy?.apiKey || null });
   hooks.explainForecast = (/** @type {{ key: string|null }} */ { key }) => explainer.explain(hooks.getForecast(), key);
+  // POST /teamclaude/ask: a claude CLI run for a caller that has none.
+  const asker = new AskRunner({ port, getConfig: () => config.proxy?.ask });
+  hooks.ask = (/** @type {import('./ask.js').AskCall} */ call) => asker.ask(call);
 
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost });
   // Catch bind-time errors (e.g. EADDRINUSE) only. Once the socket is bound we
@@ -1320,7 +1339,7 @@ async function loginApiCommand() {
   // server may have rotated an OAuth account's refresh token on disk meanwhile.
   // Saving the copy loaded before the prompt would put the dead token back and
   // lose that account on its next restart, so the row is added to a fresh read.
-  const config = await atomicConfigUpdate(disk => {
+  const config = await atomicConfigUpdate((/** @type {any} */ disk) => {
     if (!name) {
       const n = disk.accounts.filter(a => a.name.startsWith('api-')).length + 1;
       name = `api-${n}`;
@@ -2238,6 +2257,44 @@ async function distributeCommand() {
   await notifyRunningServer(config);
 }
 
+// ── ask ─────────────────────────────────────────────────────
+
+async function askCommand() {
+  const [, verb, name] = args;
+  if (verb === undefined) {
+    const { enabled, clients } = askConfig((await loadOrCreateConfig()).proxy?.ask);
+    console.log(`Ask: ${enabled ? 'on' : 'off'}`);
+    console.log(`Allowed keys: ${clients.join(', ') || 'none'}`);
+    return;
+  }
+  const isSwitch = (verb === 'on' || verb === 'off') && name === undefined;
+  const isList = (verb === 'allow' || verb === 'deny') && name !== undefined;
+  if (!isSwitch && !isList) {
+    console.error(ASK_USAGE);
+    process.exit(1);
+  }
+  let said = '';
+  try {
+    // Re-read under the config lock: the running server saves refreshed tokens
+    // to this file, and a copy loaded earlier would put the old ones back.
+    const config = await atomicConfigUpdate((/** @type {any} */ disk) => {
+      if (isSwitch) {
+        setAskEnabled(disk, verb === 'on');
+        said = `Ask is ${verb}.`;
+      } else {
+        const key = setAskClient(disk, name, verb === 'allow');
+        said = `"${key}" ${verb === 'allow' ? 'may' : 'may no longer'} use ask.`;
+      }
+    });
+    console.log(said);
+    await notifyRunningServer(config);
+  } catch (err) {
+    if (!(err instanceof ConfigOpError)) throw err;
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+
 // ── update ──────────────────────────────────────────────────
 
 async function updateCommand() {
@@ -2562,6 +2619,9 @@ Commands:
                       Spread new sessions across equal-priority accounts, each
                       pinned to its own for cache reuse (off by default);
                       'adaptive' spreads by remaining weekly credit and load
+  ask [on|off|allow <name>|deny <name>]
+                      Let the client keys you name put a question to Claude over
+                      plain HTTP, POST /teamclaude/ask (off by default)
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending

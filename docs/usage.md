@@ -207,6 +207,7 @@ teamclaude priority <name> 1 # Set rotation priority (lower = preferred)
 teamclaude route list        # Manage per-model routes (add/rm)
 teamclaude threshold 90      # Utilization at which rotation leaves an account
 teamclaude distribute on     # Spread new sessions across equal-priority accounts
+teamclaude ask on            # Serve POST /teamclaude/ask to the keys you allow (off by default)
 teamclaude probe 300         # Enable background quota refresh (off by default)
 teamclaude warmup 600        # Enable keep-warm (off by default, spends quota)
 teamclaude warmup reset 15:30 --timezone Europe/Moscow
@@ -261,7 +262,7 @@ The **Auto-switch at** control in the Proxy status card sets the fleet-wide swit
 
 The **Users** card lists the `proxy.clientKeys` users by name and role, and lets the operator manage them without editing the config. **Add user** takes a name and a role — **User** (a tenant: no `role`), **Admin** or **Read-only** — and the server generates the key (`POST /teamclaude/users/add`). The dialog shows that key once, with a Copy button; it is in no log and never in `/teamclaude/status`. Each row's **Show key** fetches that user's keys on request (`POST /teamclaude/users/key`, one per entry when a name is listed twice) into the row, with a Copy button each, until **Hide key**; every reveal is logged with who asked, never with the key. Each row's role buttons change the role (`POST /teamclaude/users/role`), and **Remove**, pressed twice, deletes every entry with that name (`POST /teamclaude/users/remove`). **Disable** shuts a user out without removing them (`POST /teamclaude/users/disable` with `{"name", "disabled": true | false}`): every entry with that name gets `"disabled": true`, and their keys are refused with a `403` saying the key has been disabled, in Anthropic's error shape so Claude Code shows the reason. That holds on every path: API requests, the dashboard (whose key prompt shows the reason), the MCP endpoint, and HTTPS-proxy tunnels, including one opened before the change, from its next request. Loopback is exempt from presenting a key, not from presenting a disabled one. The row is dimmed and marked **disabled**, and **Enable** in its place lets the same keys back in with the same role; the keys and the usage booked to the user stay throughout, and **Show key** still works. A disabled user's row in the status `users` list carries `"disabled": true`. Each change is written to the config file and reloaded, so a new key works, a removed or disabled one is refused, and a role applies from the next request; a Remote Control WebSocket already open on a removed or disabled key stays open until it closes. Usage already booked to a removed user stays under their name. Like Add account it is for the operator only, and `users` is sent in the status only to them. An admin key is not offered, and the server refuses, removing itself, disabling itself or taking its own admin role away. On a proxy with no `proxy.apiKey`, adding the first user is refused, since with no key at all every caller is let in and the first client key would lock out every remote caller that has none; removing the last one is refused there for the same reason.
 
-Any page signed in with a client key of its own — admin, user or read-only — can rotate that key: the signed-in client's initial in the header opens **Your key**, whose **Rotate key**, pressed twice, replaces the key the page signed in with (`POST /teamclaude/me/rotate`, the one control-plane `POST` a read-only key may make). The old key is refused from that moment, for the page and for every Claude Code client still using it; the page switches to the new key by itself and shows it once, with a Copy button, to hand to those clients. A name listed twice keeps its other key. The shared `proxy.apiKey` and a key-less loopback page have no key of their own to rotate.
+Any page signed in with a client key of its own — admin, user or read-only — can rotate that key: the signed-in client's initial in the header opens **Your key**, whose **Rotate key**, pressed twice, replaces the key the page signed in with (`POST /teamclaude/me/rotate`, the one control-plane change a read-only key may make). The old key is refused from that moment, for the page and for every Claude Code client still using it; the page switches to the new key by itself and shows it once, with a Copy button, to hand to those clients. A name listed twice keeps its other key. The shared `proxy.apiKey` and a key-less loopback page have no key of their own to rotate.
 
 The same dialog has a **Priority** stepper and an **Enabled** toggle. The stepper sets the account's priority one lower or higher (`POST /teamclaude/priority` with `priority: n`); rotation picks the lowest number first, so **−** moves an account earlier and **+** later. The toggle is `POST /teamclaude/disable`. Unlike switch, these write the config file and reload the server — the same as `teamclaude priority` and `teamclaude disable` / `enable` — so they persist across restarts. A disabled account cannot be switched to from its dialog; the row says to enable it first. The outcome of each change is shown in the dialog. Both are refused when the page holds a `proxy.clientKeys` key rather than the shared proxy key, unless the key's role is `"admin"`, and the dialog of such a key shows only the switch; see the endpoint notes above.
 
@@ -311,6 +312,47 @@ A client elsewhere on the network presents the proxy key the same way the CLI do
 The endpoint is one more `/teamclaude/` route and is gated like the others: the proxy key or loopback, no cross-origin requests, and, for a caller admitted without a key, a Host header naming this machine. Three things follow from that. Every holder of any proxy key can read through it, but a named `proxy.clientKeys` key is served the `"read"` tools even when the setting is `"full"`: the write tools — removing an account among them — answer only to the shared `proxy.apiKey`, to key-exempt loopback callers, and to a client key whose entry says `"role": "admin"`, so handing a client its own key never hands it the fleet unless you say so. With no proxy key configured at all, the endpoint serves only callers on the proxy's own machine (a loopback peer, no `X-Forwarded-For`/`X-Real-IP`/`Forwarded` header, and `proxy.trustLoopback` not set to `false`) and answers 403 to everyone else; set `proxy.apiKey` to reach it over the network. And a browser-based MCP client cannot reach it, because it sends an `Origin` header and is refused as cross-origin; the endpoint is for clients that run as programs. Each write is logged by the server as one line naming the tool and the arguments.
 
 It speaks both the stateless 2026-07-28 revision of the protocol and the handshake revisions before it, so a client on either works. Replies are plain JSON, never a stream.
+
+## Ask endpoint
+
+`POST /teamclaude/ask` answers one question for a program that has no Claude Code of its own, such as a phone app. The server runs the real CLI (`claude -p`) on the caller's own key, pointed back at itself, so the request is routed, limited and metered like that caller's Claude Code. The `claude` CLI must be installed on the server. Read [Compliance](compliance.md) before turning it on.
+
+It is off by default, and serves only the client keys you name:
+
+```bash
+teamclaude ask allow phone    # a proxy.clientKeys name
+teamclaude ask on
+teamclaude ask                # show the switch and the allowed keys
+```
+
+A key that is not on the list gets a `403`, admin keys and the shared `proxy.apiKey` included. A `"readonly"` key can be listed, and is the best fit for a device: it cannot switch accounts or reload. It can still use `/v1/messages`, as every client key can.
+
+```bash
+curl https://your-proxy/teamclaude/ask -H "x-api-key: tc-..." -d '{
+  "system": "Reply in one sentence.",
+  "prompt": "Alice: are you free at 6?\n\nDraft a friendly yes.",
+  "model": "sonnet", "effort": "low"
+}'
+```
+
+```json
+{ "ok": true, "text": "...", "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+  "usage": { "input_tokens": 97, "output_tokens": 64, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 } }
+```
+
+Only `prompt` is required; `model` defaults to `sonnet`. `model` in the answer is the one that served it, which differs from the one asked for when `adminOnlyModels` replaced it. The body may be up to 256 KB. With `"stream": true` the answer is server-sent events: `text` (`{ "text": "..." }`) as it is written, then `done` with the object above, or `error`.
+
+A failure is `{ "ok": false, "error": "..." }`: `400` a bad request, `401` or `403` the key, `404` ask is off, `413` too long, `429` too many runs at once, `502` Claude refused or gave no answer, `503` the server is not set up for it, `504` out of time. Hanging up cancels the run.
+
+The CLI gets no tools, MCP servers, settings, saved session or server environment, and works in an empty directory that is deleted afterwards (in memory, on a system with `/dev/shm`). The log records who asked, the model and the time taken, not the text. [Request logging](#request-logging) is separate: with `logDir` set, prompts and answers are written there like any other request's.
+
+No tools means text inside the prompt cannot make Claude *do* anything, but it can still steer what Claude *writes*. Show an answer to a person before sending it anywhere.
+
+**A server that runs as root** must name an unprivileged user in [`proxy.ask`](configuration.md#fields), or ask answers `503`. Give it a user of its own, and a `claude` that user can execute (one under `/root` is not):
+
+```json
+"ask": { "enabled": true, "clients": ["phone"], "uid": 990, "gid": 990, "command": "/usr/local/bin/claude" }
+```
 
 ## Auto-update
 

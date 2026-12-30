@@ -399,6 +399,36 @@ export function setAccountDisabled(config, query, disabled, spec = {}) {
   return { name: account.name, disabled: !!account.disabled };
 }
 
+// ── ask (proxy.ask) ──────────────────────────────────────────────────────────
+
+/**
+ * Switch POST /teamclaude/ask on or off, keeping its other settings.
+ * @param {Config} config
+ * @param {boolean} enabled
+ */
+export function setAskEnabled(config, enabled) {
+  config.proxy = { ...config.proxy, ask: { ...config.proxy?.ask, enabled } };
+}
+
+/**
+ * Let a user's key use ask, or stop letting it.
+ * @param {Config} config
+ * @param {unknown} query a clientKeys name
+ * @param {boolean} allowed
+ * @returns {string} the name
+ */
+export function setAskClient(config, query, allowed) {
+  const name = userName(query);
+  /** @type {string[]} */
+  const listed = Array.isArray(config.proxy?.ask?.clients) ? config.proxy.ask.clients : [];
+  if (allowed && !clientKeyList(config).some(e => namedAs(e, name))) throw new ConfigOpError(`There is no user named "${name}".`);
+  if (!allowed && !listed.includes(name)) throw new ConfigOpError(`"${name}" is not allowed to use ask as it is.`);
+  const clients = listed.filter(c => c !== name);
+  if (allowed) clients.push(name);
+  config.proxy = { ...config.proxy, ask: { ...config.proxy?.ask, clients } };
+  return name;
+}
+
 // ── users (proxy.clientKeys) ─────────────────────────────────────────────────
 //
 // What the dashboard's Users card changes. A user is every clientKeys entry

@@ -14,7 +14,8 @@
       { "name": "ref", "header": "x-teamclaude-ref" }
     ],
     "sessionDetail": false,
-    "mcp": "off"
+    "mcp": "off",
+    "ask": { "enabled": false, "clients": ["bob"] }
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,

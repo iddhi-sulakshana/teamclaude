@@ -28,6 +28,7 @@ import { quotaTier } from './quota-summary.js';
 import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from './responses-usage.js';
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
+import { ASK_PATH, serveAsk } from './ask.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
 import { atomicConfigUpdate } from './config.js';
 import { ConfigOpError, setThreshold, thresholdRatio } from './config-ops.js';
@@ -750,10 +751,11 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // later, since the test is the prefix rather than a list. The MCP
       // endpoint is left to serve it: its read tools are what "readonly" is
       // for, and modeFor keeps its write tools from a non-admin key. So is
-      // rotating its own key (ROTATE_OWN_KEY_PATH).
+      // rotating its own key (ROTATE_OWN_KEY_PATH), and so is asking
+      // (ASK_PATH): that changes nothing, and has a list of keys of its own.
       const who = controlRole(req.tcClient, req.tcRole);
       const url = req.url || '';
-      if (who === 'readonly' && req.method === 'POST' && url.startsWith('/teamclaude/') && !/^\/teamclaude\/mcp\/?(\?|$)/.test(url) && url !== ROTATE_OWN_KEY_PATH) {
+      if (who === 'readonly' && req.method === 'POST' && url.startsWith('/teamclaude/') && !/^\/teamclaude\/mcp\/?(\?|$)/.test(url) && url !== ROTATE_OWN_KEY_PATH && url !== ASK_PATH) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'a read-only client key cannot change anything' }));
         return;
@@ -890,6 +892,16 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           res.writeHead(known ? e.status : 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: known ? String(e.message) : 'explain failed' }));
         }
+        return;
+      }
+
+      // One question for Claude, answered by a CLI this server runs on the
+      // caller's key (ask.js). Off unless proxy.ask turns it on, and then for
+      // the client keys it lists; the settings are read per request.
+      if (req.method === 'POST' && req.url === ASK_PATH) {
+        await serveAsk(req, res, {
+          settings: config.proxy?.ask, client: req.tcClient, key: String(clientKey), ask: hooks.ask, readBody: readControlBody,
+        });
         return;
       }
 
