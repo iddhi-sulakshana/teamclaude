@@ -25,6 +25,16 @@ process.stdin.on('data', d => { input += d; }).on('end', () => {
     process.exitCode = 1;
     return;
   }
+  if (prompt === 'search') {
+    const call = { type: 'tool_use', name: 'WebSearch', input: { query: 'node' } };
+    say({ type: 'stream_event', event: { type: 'message_start', message: { model: 'claude-served-1' } } });
+    say({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Let me check.' } } });
+    say({ type: 'assistant', message: { model: 'claude-served-1', content: [{ type: 'text', text: 'Let me check.' }] } });
+    say({ type: 'assistant', message: { model: 'claude-served-1', content: [call] } });
+    say({ type: 'user', message: { content: [{ type: 'tool_result', content: 'Web search results' }] } });
+    say({ type: 'result', is_error: false, stop_reason: 'end_turn', num_turns: 2, result: 'Node 26.', usage: { server_tool_use: { web_search_requests: 0 } } });
+    return;
+  }
   const text = prompt === 'report'
     ? JSON.stringify({
       args, input, cwd: process.cwd(), files: fs.readdirSync('.'), env: process.env,
@@ -82,14 +92,14 @@ test('unusable ask settings fall back to the defaults', () => {
 });
 
 test('a request needs a prompt and well-formed options', () => {
-  assert.deepEqual(parseAskRequest({ prompt: 'hi' }), { prompt: 'hi', system: null, model: 'sonnet', effort: null, stream: false });
+  assert.deepEqual(parseAskRequest({ prompt: 'hi' }), { prompt: 'hi', system: null, model: 'sonnet', effort: null, stream: false, webSearch: false });
   assert.deepEqual(
-    parseAskRequest({ prompt: 'hi', system: 's', model: 'claude-opus-5-5[1m]', effort: 'low', stream: true }),
-    { prompt: 'hi', system: 's', model: 'claude-opus-5-5[1m]', effort: 'low', stream: true },
+    parseAskRequest({ prompt: 'hi', system: 's', model: 'claude-opus-5-5[1m]', effort: 'low', stream: true, webSearch: true }),
+    { prompt: 'hi', system: 's', model: 'claude-opus-5-5[1m]', effort: 'low', stream: true, webSearch: true },
   );
   for (const [body, message] of [
     [null, /JSON object/], [[], /JSON object/], [{}, /"prompt"/], [{ prompt: '  ' }, /"prompt"/], [{ prompt: 7 }, /"prompt"/],
-    [{ prompt: 'x', system: 7 }, /"system"/], [{ prompt: 'x', effort: 'huge' }, /"effort"/], [{ prompt: 'x', stream: 'yes' }, /"stream"/],
+    [{ prompt: 'x', system: 7 }, /"system"/], [{ prompt: 'x', effort: 'huge' }, /"effort"/], [{ prompt: 'x', stream: 'yes' }, /"stream"/], [{ prompt: 'x', webSearch: 1 }, /"webSearch"/],
     // A model is an argument of its own; one that reads as a flag must not be.
     [{ prompt: 'x', model: '--mcp-config' }, /"model"/], [{ prompt: 'x', model: 'a b' }, /"model"/],
   ]) {
@@ -100,7 +110,7 @@ test('a request needs a prompt and well-formed options', () => {
 test('an answer carries the text, the model that served it and its usage', async () => {
   await withRunner({}, async runner => {
     assert.deepEqual(await ask(runner, 'colours'), {
-      text: 'Red and blue \u{1F535}.', model: 'claude-served-1', stop_reason: 'end_turn',
+      text: 'Red and blue \u{1F535}.', model: 'claude-served-1', stop_reason: 'end_turn', webUsed: false,
       usage: { input_tokens: 52, output_tokens: 8, cache_read_input_tokens: 3, cache_creation_input_tokens: 1 },
     });
   });
@@ -136,6 +146,36 @@ test('the CLI is locked down and runs on the caller\'s key', async () => {
   } finally {
     delete process.env.ASK_TEST_SECRET;
   }
+});
+
+test('web search gives the CLI that one tool and no way to read a file', async () => {
+  await withRunner({}, async runner => {
+    const report = async webSearch => JSON.parse((await ask(runner, 'report', { webSearch })).text);
+    const [plain, web] = [await report(false), await report(true)];
+    const after = (seen, flag) => seen.args[seen.args.indexOf(flag) + 1];
+    assert.equal(after(plain, '--tools'), '');
+    assert.ok(!plain.args.includes('--allowedTools'));
+    assert.equal(after(web, '--tools'), 'WebSearch');
+    assert.equal(after(web, '--allowedTools'), 'WebSearch');
+    assert.equal(after(web, '--permission-mode'), 'dontAsk');
+    // --bare has no WebSearch to give; these two stand in for what it leaves out.
+    for (const flag of ['--safe-mode', '--restricted', '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']) {
+      assert.ok(web.args.includes(flag), flag);
+    }
+    assert.ok(!web.args.includes('--bare'));
+    // Outside --bare the CLI swaps an "@/path" in the prompt for that file's
+    // contents, tools or no tools.
+    for (const seen of [plain, web]) assert.equal(seen.env.CLAUDE_CODE_DISABLE_ATTACHMENTS, '1');
+  });
+});
+
+test('an answer says whether the web was used, and leaves out what came before the search', async () => {
+  await withRunner({}, async runner => {
+    const searched = await ask(runner, 'search', { webSearch: true });
+    assert.equal(searched.webUsed, true);
+    assert.equal(searched.text, 'Node 26.');
+    assert.equal((await ask(runner, 'colours', { webSearch: true })).webUsed, false, 'allowed, but not used');
+  });
 });
 
 test('private text reaches the CLI by file and stdin, never as an argument', async () => {

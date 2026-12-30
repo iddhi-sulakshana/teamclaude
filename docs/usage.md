@@ -336,7 +336,7 @@ curl https://your-proxy/teamclaude/ask -H "x-api-key: tc-..." -d '{
 ```
 
 ```json
-{ "ok": true, "text": "...", "model": "claude-sonnet-5-5", "stop_reason": "end_turn",
+{ "ok": true, "text": "...", "model": "claude-sonnet-5-5", "stop_reason": "end_turn", "webUsed": false,
   "usage": { "input_tokens": 97, "output_tokens": 64, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 } }
 ```
 
@@ -344,9 +344,14 @@ Only `prompt` is required; `model` defaults to `sonnet`. `model` in the answer i
 
 A failure is `{ "ok": false, "error": "..." }`: `400` a bad request, `401` or `403` the key, `404` ask is off, `413` too long, `429` too many runs at once, `502` Claude refused or gave no answer, `503` the server is not set up for it, `504` out of time. Hanging up cancels the run.
 
-The CLI gets no tools, MCP servers, settings, saved session or server environment, and works in an empty directory that is deleted afterwards (in memory, on a system with `/dev/shm`). The log records who asked, the model and the time taken, not the text. [Request logging](#request-logging) is separate: with `logDir` set, prompts and answers are written there like any other request's.
+**Web search** is off unless the request says `"webSearch": true`, which gives Claude that one tool. `webUsed` in the answer says whether it was called. `text` is the final answer alone, without anything written before the search; a stream will already have sent that, so take the text from its `done` event. Two things to know:
 
-No tools means text inside the prompt cannot make Claude *do* anything, but it can still steer what Claude *writes*. Show an answer to a person before sending it anywhere.
+- After a search, the answer is partly built from web pages that anyone can write. Do not act on commands in it when `webUsed` is true.
+- The words Claude searches for leave the server, and text quoted in the prompt can influence them. Leave web search off for prompts that hold private chats.
+
+The CLI gets no other tools, no MCP servers, settings, saved session or server environment, and works in an empty directory that is deleted afterwards (in memory, on a system with `/dev/shm`). The log records who asked, the model and the time taken, not the text. [Request logging](#request-logging) is separate: with `logDir` set, prompts and answers are written there like any other request's.
+
+Without web search, text inside the prompt cannot make Claude *do* anything, but it can still steer what Claude *writes*. Show an answer to a person before sending it anywhere.
 
 **A server that runs as root** must name an unprivileged user in [`proxy.ask`](configuration.md#fields), or ask answers `503`. Give it a user of its own, and a `claude` that user can execute (one under `/root` is not):
 

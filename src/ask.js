@@ -9,10 +9,11 @@
 // docs/compliance.md has a word about.
 //
 // The prompt may quote text other people wrote, so the CLI is given nothing to
-// act with: no tools, no MCP servers, no settings, no saved session, an empty
-// directory, none of the server's environment, and never root. The text itself
-// is not logged, and what has to be a file lives in memory where the system
-// has a place for that, for as long as the run does.
+// act with: no tools (or web search alone, when the caller asks for it), no
+// MCP servers, no settings, no saved session, an empty directory, none of the
+// server's environment, and never root. The text itself is not logged, and
+// what has to be a file lives in memory where the system has a place for that,
+// for as long as the run does.
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -39,9 +40,9 @@ const STALE_MS = 2 * MAX_TIMEOUT_SECONDS * 1000;
 
 /**
  * @typedef {{ enabled: boolean, clients: string[], maxParallel: number, timeoutMs: number, uid: number|null, gid: number|null, command: string }} AskConfig
- * @typedef {{ prompt: string, system: string|null, model: string, effort: string|null, stream: boolean }} AskRequest
+ * @typedef {{ prompt: string, system: string|null, model: string, effort: string|null, stream: boolean, webSearch: boolean }} AskRequest
  * @typedef {{ input_tokens: number, output_tokens: number, cache_read_input_tokens: number, cache_creation_input_tokens: number }} AskUsage
- * @typedef {{ text: string, model: string|null, stop_reason: string|null, usage: AskUsage }} AskAnswer
+ * @typedef {{ text: string, model: string|null, stop_reason: string|null, webUsed: boolean, usage: AskUsage }} AskAnswer
  * @typedef {{ key: string, request: AskRequest, signal?: AbortSignal, onText?: (text: string) => void }} AskCall
  */
 
@@ -82,13 +83,14 @@ export function askConfig(raw) {
  */
 export function parseAskRequest(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AskError(400, 'the body must be a JSON object');
-  const { prompt, system = null, model = DEFAULT_MODEL, effort = null, stream = false } = body;
+  const { prompt, system = null, model = DEFAULT_MODEL, effort = null, stream = false, webSearch = false } = body;
   if (typeof prompt !== 'string' || !prompt.trim()) throw new AskError(400, '"prompt" must be a non-empty string');
   if (system !== null && typeof system !== 'string') throw new AskError(400, '"system" must be a string');
   if (typeof model !== 'string' || !MODEL.test(model)) throw new AskError(400, '"model" must be a model id or alias');
   if (effort !== null && !EFFORTS.includes(effort)) throw new AskError(400, `"effort" must be one of ${EFFORTS.join(', ')}`);
   if (typeof stream !== 'boolean') throw new AskError(400, '"stream" must be true or false');
-  return { prompt, system, model, effort, stream };
+  if (typeof webSearch !== 'boolean') throw new AskError(400, '"webSearch" must be true or false');
+  return { prompt, system, model, effort, stream, webSearch };
 }
 
 /**
@@ -99,10 +101,14 @@ export function parseAskRequest(body) {
  */
 function askArgs(request, systemFile) {
   return [
-    '-p', '--bare',
+    '-p',
+    // --bare drops the most, WebSearch included. With a search, the next two do
+    // its work: no customizations, and no file outside the empty directory.
+    ...(request.webSearch
+      ? ['--safe-mode', '--restricted', '--tools', 'WebSearch', '--allowedTools', 'WebSearch', '--permission-mode', 'dontAsk']
+      : ['--bare', '--tools', '']),
     '--model', request.model,
     ...(request.effort ? ['--effort', request.effort] : []),
-    '--tools', '',
     '--strict-mcp-config',
     '--disable-slash-commands',
     '--no-session-persistence',
@@ -127,6 +133,9 @@ function askEnv({ port, key, home }) {
     ANTHROPIC_API_KEY: key,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     DISABLE_AUTOUPDATER: '1',
+    // Or an "@/path" in the prompt is replaced with that file's contents, with
+    // no tool involved: a line in a quoted chat could read the server's files.
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
     // The proxy already retries and fails over; the CLI's own ten retries only
     // turn a refusal the caller could act on into a timeout.
     CLAUDE_CODE_MAX_RETRIES: '1',
@@ -141,6 +150,8 @@ class AnswerReader {
     this.pending = '';
     /** @type {string|null} the model that answered, not the one that was asked for */
     this.model = null;
+    /** Whether a tool was called. The usage counters stay at zero for a search the CLI made. */
+    this.toolUsed = false;
     /** @type {any} */
     this.result = null;
   }
@@ -163,6 +174,9 @@ class AnswerReader {
     let msg;
     try { msg = JSON.parse(line); } catch { return; } // a warning printed between the events
     if (msg?.type === 'result') { this.result = msg; return; }
+    if (msg?.type === 'assistant' && Array.isArray(msg.message?.content)) {
+      this.toolUsed ||= msg.message.content.some((/** @type {any} */ block) => /tool_use$/.test(block?.type));
+    }
     if (msg?.type !== 'stream_event') return;
     const event = msg.event;
     if (event?.type === 'message_start' && typeof event.message?.model === 'string') this.model = event.message.model;
@@ -178,6 +192,7 @@ class AnswerReader {
       text: r.result,
       model: this.model,
       stop_reason: typeof r.stop_reason === 'string' ? r.stop_reason : null,
+      webUsed: this.toolUsed, // web search is the only tool there is
       usage: {
         input_tokens: count('input_tokens'),
         output_tokens: count('output_tokens'),
