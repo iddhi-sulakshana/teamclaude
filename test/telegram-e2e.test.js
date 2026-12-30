@@ -39,7 +39,7 @@ async function withServer(fn, { telegram = t => t, config = {}, env = {}, state 
         proxy: {
           apiKey: 'tc-test',
           clientKeys: [{ name: 'bob', key: 'tc-bob', role: 'readonly', telegramId: BOB }, { name: 'carol', key: 'tc-carol' }],
-          telegram: telegram({ enabled: true, tokenFile, chatId: CHAT, timeZone: 'UTC', apiBase: fake.apiBase }),
+          telegram: telegram({ enabled: true, tokenFile, chatId: CHAT, timeZone: 'UTC', apiBase: fake.apiBase }, fake),
         },
         upstream: `http://127.0.0.1:${deadPort}`,
         upstreamProxy: false,
@@ -84,11 +84,14 @@ async function fakeAnthropic(dir) {
         const body = JSON.parse(raw);
         exchanged.push(body);
         const who = body.code?.split('_')[0];
-        if (who === 'mistyped') answer(400, { error: { message: "Invalid 'code'" } });
+        if (body.grant_type === 'refresh_token') answer(400, { error: 'invalid_grant' });
+        else if (who === 'mistyped') answer(400, { error: { message: "Invalid 'code'" } });
         else answer(200, { access_token: `access-${who}`, refresh_token: `refresh-${who}`, expires_in: 28800 });
       } else if (req.url === '/api/oauth/profile') {
         const who = /access-(\w+)/.exec(req.headers.authorization || '')?.[1];
         answer(200, { account: { uuid: `u-${who}`, email: `${who}@x`, has_claude_max: true }, organization: { uuid: 'org', name: 'Org' } });
+      } else if (req.url?.startsWith('/v1/messages')) {
+        answer(200, { id: 'm', type: 'message', role: 'assistant', model: 'claude-x', content: [], usage: { input_tokens: 1, output_tokens: 1 } });
       } else answer(404, {});
     });
   });
@@ -105,6 +108,9 @@ async function fakeAnthropic(dir) {
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
   return { url: `http://127.0.0.1:${proxy.address().port}`, ca, exchanged, stop: () => { for (const s of sockets) s.destroy(); proxy.close(); } };
 }
+
+const code = who => `${who}_`.padEnd(48, 'x');
+const stateIn = text => /state=([\w-]{43})/.exec(text)[1];
 
 // Side by side: each has a server, a Bot API and a directory of its own.
 describe('the server with the bot', { concurrency: true }, () => {
@@ -147,6 +153,12 @@ describe('the server with the bot', { concurrency: true }, () => {
     }
   });
 
+  test('the token itself in place of the file name is not logged', async () => {
+    await withServer(async ({ server, fake }) => {
+      await fake.until(() => /Telegram bot is off: .*tokenFile.*ENOENT/.test(server.output()));
+    }, { telegram: (t, fake) => ({ ...t, tokenFile: fake.token }) }); // withServer checks the output
+  });
+
   test('off by default, and off unless enabled is true', async () => {
     for (const telegram of [() => undefined, t => ({ ...t, enabled: 'yes' })]) {
       await withServer(async ({ server, fake }) => {
@@ -180,8 +192,6 @@ describe('the server with the bot', { concurrency: true }, () => {
   test("a login saves the owner's seat and nothing else: a mistyped code, the wrong account, then the right one", async () => {
     const dir = await mkdtemp(join(tmpdir(), 'teamclaude-telegram-anthropic-'));
     const anthropic = await fakeAnthropic(dir);
-    const code = who => `${who}_`.padEnd(48, 'x');
-    const stateIn = text => /state=([\w-]{43})/.exec(text)[1];
     try {
       await withServer(async ({ server, fake, say }) => {
         const first = stateIn(await say(BOB, '/login'));
@@ -205,6 +215,48 @@ describe('the server with the bot', { concurrency: true }, () => {
         assert.match(server.output(), /Telegram login for "bob@x": another account signed in, so nothing was saved/);
         assert.ok(!JSON.stringify(fake.sent).includes('eve@x'), 'the group is not told which account it was');
       }, { config: { upstreamProxy: anthropic.url }, env: { NODE_EXTRA_CA_CERTS: anthropic.ca } });
+    } finally {
+      anthropic.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a dead seat locks its owner out, and one login through the bot lets them back in', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teamclaude-telegram-anthropic-'));
+    const anthropic = await fakeAnthropic(dir);
+    try {
+      await withServer(async ({ server, say }) => {
+        const ask = () => fetch(`http://127.0.0.1:${server.port}/v1/messages`, {
+          method: 'POST', headers: { 'x-api-key': 'tc-bob', 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-x', max_tokens: 1, messages: [] }),
+        });
+        await (await ask()).text(); // finds the refresh token dead
+        const refused = await ask();
+        assert.equal(refused.status, 403);
+        assert.match((await refused.json()).error.message, /Send \/login to the bot in the Telegram group/);
+        assert.equal(await say(BOB, '/status'), 'Seat: bob@x needs a re-login, send /login\nKey: paused until you sign in again');
+        assert.equal(await say(BOB, `${code('bob')}#${stateIn(await say(BOB, '/login'))}`), TEXT.done);
+        assert.equal(await say(BOB, '/status'), 'Seat: bob@x works\nKey: on');
+        assert.equal((await ask()).status, 200);
+      }, { config: { upstream: 'https://api.anthropic.com', upstreamProxy: anthropic.url, accounts: [{ ...bobSeat, expiresAt: Date.now() - 1000 }] }, env: { NODE_EXTRA_CA_CERTS: anthropic.ca } });
+    } finally {
+      anthropic.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a login goes through the seat's own proxy, not the fleet's", async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teamclaude-telegram-anthropic-'));
+    const anthropic = await fakeAnthropic(dir);
+    try {
+      await withServer(async ({ server, say }) => {
+        assert.equal(await say(BOB, `${code('bob')}#${stateIn(await say(BOB, '/login'))}`), TEXT.done);
+        const [seat] = (await onDisk(server)).accounts;
+        assert.equal(seat.refreshToken, 'refresh-bob');
+        assert.equal(seat.routing, anthropic.url, 'and keeps it');
+      }, {
+        config: { upstreamProxy: `http://127.0.0.1:${await closedPort()}`, accounts: [{ ...bobSeat, routing: anthropic.url }] },
+        env: { NODE_EXTRA_CA_CERTS: anthropic.ca },
+      });
     } finally {
       anthropic.stop();
       await rm(dir, { recursive: true, force: true });

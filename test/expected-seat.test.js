@@ -9,12 +9,14 @@ import { WrongSeatError, refuseOtherSeat } from '../src/identity.js';
 // A sign-in link made for one seat: whichever Claude account the browser signs
 // in as, only that seat's tokens may be saved.
 
-const accounts = [{ name: 'a@x' }, { name: 'b@x' }];
+// Two logins of one person share a name (a Claude and a Codex one), so a seat is
+// told by its entry id.
+const accounts = [{ id: 'a1', name: 'a@x' }, { id: 'b1', name: 'a@x' }];
 
 test('the expected seat passes; another seat or a new account is refused', () => {
-  assert.doesNotThrow(() => refuseOtherSeat(accounts, 0, 'a@x'));
-  assert.throws(() => refuseOtherSeat(accounts, 1, 'a@x'), WrongSeatError);
-  assert.throws(() => refuseOtherSeat(accounts, -1, 'a@x'), WrongSeatError);
+  assert.doesNotThrow(() => refuseOtherSeat(accounts, 0, 'a1'));
+  assert.throws(() => refuseOtherSeat(accounts, 1, 'a1'), WrongSeatError);
+  assert.throws(() => refuseOtherSeat(accounts, -1, 'a1'), WrongSeatError);
   assert.doesNotThrow(() => refuseOtherSeat(accounts, -1, null), 'no seat expected: the dashboard may add accounts');
 });
 
@@ -28,7 +30,7 @@ test('a refused login leaves the config file as it was', async () => {
     const bytes = JSON.stringify({ proxy: { port: 1, apiKey: 'k' }, accounts: [{ name: 'a@x', type: 'oauth', refreshToken: 'old' }] });
     await writeFile(path, bytes);
     await assert.rejects(atomicConfigUpdate(config => {
-      refuseOtherSeat(config.accounts, -1, 'a@x');
+      refuseOtherSeat(config.accounts, -1, 'a1');
       config.accounts.push({ name: 'new' });
     }), WrongSeatError);
     assert.equal(await readFile(path, 'utf8'), bytes);

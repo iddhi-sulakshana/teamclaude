@@ -137,11 +137,12 @@ export class WrongSeatError extends Error {}
  * account may sign in, as from the CLI or the dashboard's Add account.
  * @param {any[]} accounts
  * @param {number} idx the row the login would update, or -1 to add one
- * @param {string|null} expect the seat's account name
+ * @param {string|null} expect the seat's entry id: one person's Claude and
+ *   Codex logins share a name
  */
 export function refuseOtherSeat(accounts, idx, expect) {
-  if (expect && accounts[idx]?.name !== expect) {
-    throw new WrongSeatError(`the account that signed in is not "${expect}"`);
+  if (expect && accounts[idx]?.id !== expect) {
+    throw new WrongSeatError('the account that signed in is not the expected seat');
   }
 }
 

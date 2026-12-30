@@ -17,7 +17,10 @@ const START = Date.UTC(2026, 0, 7, 8, 0);
 const CODE = 'K1SzTVpXIAiVME9Sq3G2q0vVKpzXEPDZEvwMx5CqhcE0zDdj';
 const IDS = { alice: 11, bob: 22, carol: 33, guest: 44, banned: 55 };
 
-const seat = (name, owner) => ({ name, owner, type: 'oauth', accessToken: 'T', refreshToken: 'r', expiresAt: START + 1000 * HOUR, seatTier: 'team_standard' });
+const seat = (name, owner) => ({ id: `id-${name}`, name, owner, type: 'oauth', accessToken: 'T', refreshToken: 'r', expiresAt: START + 1000 * HOUR, seatTier: 'team_standard' });
+
+// Bob's Codex login has the same name as his Claude seat, and comes first.
+const codexNamesake = { id: 'id-codex', name: 'bob@x', owner: 'bob', type: 'oauth', provider: 'codex', accessToken: 'T', refreshToken: 'r', expiresAt: START + 1000 * HOUR };
 
 const freshProxy = () => ({
   apiKey: 'shared',
@@ -35,9 +38,10 @@ const freshProxy = () => ({
 async function withBot(fn, { finish = async () => 'ok', saved, api, sleep } = {}) {
   const fake = await startFakeTelegram();
   const accounts = new AccountManager(
-    [seat('alice@x', 'alice'), seat('bob@x', 'bob'), seat('carol@x', 'carol'), seat('banned@x', 'banned'), seat('dave@x', 'dave')], 0.98,
+    [codexNamesake, seat('alice@x', 'alice'), seat('bob@x', 'bob'), seat('carol@x', 'carol'), seat('banned@x', 'banned'), seat('dave@x', 'dave')], 0.98,
   ).accounts;
-  const byName = name => accounts.find(a => a.name === name);
+  const byName = name => accounts.find(a => a.name === name && a !== accounts[0]);
+  const byId = id => accounts.find(a => a.id === id);
   const clock = { now: START };
   const lines = [];
   const proxy = freshProxy();
@@ -46,7 +50,7 @@ async function withBot(fn, { finish = async () => 'ok', saved, api, sleep } = {}
     api: api?.(fake) ?? new TelegramApi({ token: fake.token, apiBase: fake.apiBase }),
     chatId: CHAT,
     timeZone: 'UTC',
-    logins: new OwnerLogins({ begin: beginPastedCodeLogin, finish: (...args) => finish({ byName }, ...args), now: () => clock.now }),
+    logins: new OwnerLogins({ begin: beginPastedCodeLogin, finish: (...args) => finish({ byId }, ...args), now: () => clock.now }),
     getAccounts: () => accounts,
     getProxyConfig: () => proxy,
     getUsage: name => (name === 'bob' ? { '5h': w(1), '24h': w(2), month: w(3) } : undefined),
@@ -67,7 +71,7 @@ async function withBot(fn, { finish = async () => 'ok', saved, api, sleep } = {}
     return fake.messages().slice(before).map(m => m.text);
   };
   try {
-    await fn({ bot, make, fake, byName, clock, lines, proxy, message, say });
+    await fn({ bot, make, fake, byName, byId, clock, lines, proxy, message, say });
     const secret = fake.token.split(':')[1];
     assert.ok(!lines.join('\n').includes(secret), 'no log line carries the token');
   } finally {
@@ -75,6 +79,7 @@ async function withBot(fn, { finish = async () => 'ok', saved, api, sleep } = {}
     await fake.stop();
   }
 }
+const works = async ({ byId }, _pending, _code, id) => { byId(id).status = 'active'; return 'ok'; };
 const w = requests => ({ requests, connections: 0, inputTokens: 10, outputTokens: 5, cacheTokens: 0 });
 const stateIn = text => /state=([\w-]{43})/.exec(text)[1];
 const login = async (say, who) => stateIn((await say(who, '/login'))[0]);
@@ -109,6 +114,18 @@ test('/login gives a link for your own seat, also while it still works', async (
     assert.match(text, /^Sign in as bob@x: <a href="https:\/\/claude\.ai\/oauth\/authorize\?[^"]+">sign-in link<\/a> \(valid until 08:15\)\n1\. /);
     assert.deepEqual(fake.messages()[0].link_preview_options, { is_disabled: true }, 'Telegram must not fetch the link');
     assert.match((await say('alice', '/login'))[0], /^Sign in as alice@x/, 'an admin gets their own seat, like anyone');
+    assert.deepEqual(await say('guest', '/login'), [TEXT.noSeat]);
+  });
+});
+
+test('only Claude seats count: a dead Codex login is neither announced nor offered a link', async () => {
+  await withBot(async ({ bot, fake, byId, say }) => {
+    byId('id-codex').status = 'error';
+    await bot.tick();
+    assert.deepEqual(fake.messages(), []);
+    assert.match((await say('bob', '/status'))[0], /^Seat: bob@x works\n/);
+    assert.match((await say('bob', '/login'))[0], /^Sign in as bob@x/);
+    byId('id-codex').owner = 'guest';
     assert.deepEqual(await say('guest', '/login'), [TEXT.noSeat]);
   });
 });
@@ -169,7 +186,6 @@ test('a telegramId added while running counts at once', async () => {
 // ── logins ───────────────────────────────────────────────────
 
 test('a good paste confirms only once the seat works', async () => {
-  const works = async ({ byName }, _pending, _code, name) => { byName(name).status = 'active'; return 'ok'; };
   await withBot(async ({ say, byName, lines }) => {
     byName('bob@x').status = 'error';
     byName('banned@x').status = 'error';
@@ -191,6 +207,61 @@ test("only the owner's paste finishes a login", async () => {
     assert.equal(finished, 0);
     assert.deepEqual(await say('bob', `${CODE}#${state}`), [TEXT.done]);
   }, { finish: async () => { finished++; return 'ok'; } });
+});
+
+test('a login is judged by its own seat, not by a namesake', async () => {
+  await withBot(async ({ say, byId }) => {
+    byId('id-bob@x').status = 'error';
+    byId('id-codex').status = 'active';
+    assert.deepEqual(await say('bob', `${CODE}#${await login(say, 'bob')}`), [TEXT.failed], 'still dead');
+  });
+  await withBot(async ({ say, byId }) => {
+    byId('id-bob@x').status = 'error';
+    byId('id-codex').status = 'error';
+    byId('id-codex').owner = null;
+    assert.deepEqual(await say('bob', `${CODE}#${await login(say, 'bob')}`), [TEXT.done]);
+  }, { finish: works });
+});
+
+test('a seat with no entry id gets no link, since a login could not be held to it', async () => {
+  await withBot(async ({ say, byName }) => {
+    byName('bob@x').id = null;
+    assert.deepEqual(await say('bob', '/login'), [TEXT.failed]);
+  });
+});
+
+test('with another seat still dead, the key is not said to be back', async () => {
+  await withBot(async ({ say, byName }) => {
+    byName('carol@x').owner = 'bob';
+    byName('bob@x').status = 'error';
+    byName('carol@x').status = 'error';
+    assert.deepEqual(await say('bob', `${CODE}#${await login(say, 'bob')}`), [TEXT.doneStillPaused('bob@x', 'carol@x')]);
+    assert.deepEqual(await say('bob', `${CODE}#${await login(say, 'bob')}`), [TEXT.done]);
+  }, { finish: works });
+});
+
+test('a code pasted again after it worked gets the same answer again', async () => {
+  let finished = 0;
+  await withBot(async ({ say, lines }) => {
+    const state = await login(say, 'bob');
+    assert.deepEqual(await say('bob', `${CODE}#${state}`), [TEXT.done]);
+    assert.deepEqual(await say('bob', `${CODE}#${state}`), [TEXT.done]);
+    assert.equal(finished, 1);
+    assert.equal(lines.length, 1, 'and is logged once');
+  }, { finish: async () => { finished++; return 'ok'; } });
+});
+
+test('a seat given to someone else is out of reach of its old owner, before a paste and after one', async () => {
+  let finished = 0;
+  await withBot(async ({ say, byName }) => {
+    const state = await login(say, 'bob');
+    byName('bob@x').owner = 'carol';
+    assert.deepEqual(await say('bob', `${CODE}#${state}`), [TEXT.notYours]);
+    assert.equal(finished, 0);
+  }, { finish: async () => { finished++; return 'ok'; } });
+  await withBot(async ({ say }) => {
+    assert.deepEqual(await say('bob', `${CODE}#${await login(say, 'bob')}`), [TEXT.notYours], 'no new link either');
+  }, { finish: async ({ byId }, _pending, _code, id) => { byId(id).owner = 'carol'; return 'wrong-seat'; } });
 });
 
 test('the wrong account gets a new link; a bad code keeps the old one', async () => {
@@ -320,7 +391,7 @@ test('a seat that dies again soon after a login through the bot is announced aga
     const before = fake.messages().length;
     await bot.tick();
     assert.equal(fake.messages().length, before + 1);
-  }, { finish: async ({ byName }, _pending, _code, name) => { byName(name).status = 'active'; return 'ok'; } });
+  }, { finish: works });
 });
 
 // ── trouble ──────────────────────────────────────────────────
@@ -363,7 +434,7 @@ test('a message the bot chokes on does not stop it', async () => {
     bot.start();
     fake.push(null);
     fake.push({ message_id: 1, chat: null, from: 7, text: 5 });
-    fake.failNext(500, 'oops', 'sendMessage');
+    fake.failNext(400, 'oops', 'sendMessage');
     fake.push(message('bob', '/status'));
     await fake.until(() => fake.messages().length === 1);
     fake.push(message('bob', '/status'));
@@ -377,6 +448,20 @@ test('a reply that hits the rate limit is sent again after the wait', async () =
     fake.failNext(429, { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 3 } }, 'sendMessage');
     assert.equal((await say('bob', '/status')).length, 2);
     assert.deepEqual(waits, [3000]);
+  }, { sleep: async ms => { waits.push(ms); } });
+});
+
+test('a reply Telegram drops is sent again, waiting longer each time, and given up after four tries', async () => {
+  const waits = [];
+  await withBot(async ({ fake, say, lines }) => {
+    const down = { ok: false, error_code: 502, description: 'Bad Gateway' };
+    for (let i = 0; i < 3; i++) fake.failNext(502, down, 'sendMessage');
+    assert.equal((await say('bob', '/status')).length, 4);
+    assert.deepEqual(waits, [1000, 2000, 4000]);
+    assert.deepEqual(lines, [], 'it got through');
+    for (let i = 0; i < 4; i++) fake.failNext(502, down, 'sendMessage');
+    assert.equal((await say('bob', '/status')).length, 4);
+    assert.equal(lines.length, 1);
   }, { sleep: async ms => { waits.push(ms); } });
 });
 
@@ -422,10 +507,10 @@ test('a name lookup that fails at first is made up later', async () => {
 test('an error that comes back after a good reply is logged again', async () => {
   await withBot(async ({ fake, say, lines }) => {
     for (const fails of [true, true, false, true]) {
-      if (fails) fake.failNext(500, { ok: false, description: 'Internal Server Error' }, 'sendMessage');
+      if (fails) fake.failNext(400, { ok: false, description: 'Bad Request: no rights' }, 'sendMessage');
       await say('bob', '/status');
     }
-    assert.equal(lines.filter(l => l.includes('Internal Server Error')).length, 2, lines.join('\n'));
+    assert.equal(lines.filter(l => l.includes('no rights')).length, 2, lines.join('\n'));
   });
 });
 

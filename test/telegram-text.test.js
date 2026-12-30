@@ -28,6 +28,10 @@ test('an announcement says the key is paused only when it is', () => {
   assert.equal(announceText({ tag: 'T', seat: 's@x', paused: false }), 'T your Claude seat (s@x) needs a re-login. Send /login when you have 2 minutes.');
 });
 
+test('a fixed seat with another still dead says why the key stays paused', () => {
+  assert.equal(TEXT.doneStillPaused('a@x', '<b>'), 'Done. a@x works again, but your key stays paused: &lt;b&gt; needs a re-login too. Send /login for it.');
+});
+
 test('a link comes with the three steps', () => {
   assert.deepEqual(linkText({ seat: 's@x', url: 'https://x/', until: '14:20' }).split('\n').slice(1), [
     '1. Open it, in a private window if you use another Claude account.',

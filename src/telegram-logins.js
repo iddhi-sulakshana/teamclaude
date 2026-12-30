@@ -9,8 +9,9 @@ import { PendingLogins } from './pending-logins.js';
 const MAX_LINKS = 50;
 
 // Claude shows `code#state`; the state is 32 bytes in base64url (oauth.js).
-const CODE = /^[\w-]{20,}$/;
-const STATE = /^[\w-]{43}$/;
+// In a link either may be last, with whatever the sentence around it ends in.
+const CODE = /^[\w-]{20,}/;
+const STATE = /^[\w-]{43}(?![\w-])/;
 const CODE_AND_STATE = /(?<![\w-])([\w-]{20,})#([\w-]{43})(?![\w-])/;
 const CALLBACK_HOSTS = ['console.anthropic.com', 'platform.claude.com'];
 
@@ -26,11 +27,10 @@ export function readPaste(text) {
     if (/^https:\/\/claude\.(ai|com)\/magic-link\b/.test(link)) return { kind: 'email-link' };
     if (!URL.canParse(link)) continue;
     const url = new URL(link);
-    const code = url.searchParams.get('code') || '';
-    const state = url.searchParams.get('state') || '';
-    if (CALLBACK_HOSTS.includes(url.hostname) && url.pathname === '/oauth/code/callback' && CODE.test(code) && STATE.test(state)) {
-      return { kind: 'code', code, state };
-    }
+    if (!CALLBACK_HOSTS.includes(url.hostname) || url.pathname !== '/oauth/code/callback') continue;
+    const code = CODE.exec(url.searchParams.get('code') || '')?.[0];
+    const state = STATE.exec(url.searchParams.get('state') || '')?.[0];
+    if (code && state) return { kind: 'code', code, state };
   }
   const pasted = CODE_AND_STATE.exec(text);
   return pasted && { kind: 'code', code: pasted[1], state: pasted[2] };
@@ -38,7 +38,7 @@ export function readPaste(text) {
 
 /**
  * @typedef {'ok'|'bad-code'|'wrong-seat'|'failed'} LoginResult how a login the server tried came out
- * @typedef {LoginResult|'lapsed'|'not-yours'|'busy'} PasteResult
+ * @typedef {LoginResult|'repeat'|'lapsed'|'not-yours'|'busy'} PasteResult `repeat`: this code has already worked
  * @typedef {(pending: import('./pending-logins.js').Login, code: string, seat: string) => Promise<LoginResult>} FinishLogin
  */
 
@@ -49,24 +49,24 @@ export class OwnerLogins {
   constructor({ begin, finish, now = () => Date.now() }) {
     this._begin = begin;
     this._finish = finish;
+    this._now = now;
     this._pending = new PendingLogins({ now, max: MAX_LINKS });
-    /** @type {Map<string, { user: string, seat: string, busy: boolean }>} by state */
+    /** @type {Map<string, { user: string, seat: string, expiresAt: number, busy: boolean, done: boolean }>} by state */
     this._owners = new Map();
   }
 
   /**
    * A sign-in link for a user's own seat, in place of any they had.
    * @param {string} user
-   * @param {string} seat
+   * @param {string} seat its entry id
    * @returns {{ url: string, expiresAt: number }}
    */
   start(user, seat) {
-    this._pending.sweep();
     for (const [state, owner] of this._owners) {
-      if (owner.user === user || !this._pending.pending.has(state)) this._drop(state);
+      if (owner.user === user || owner.expiresAt <= this._now()) this._drop(state);
     }
     const { url, state, expiresAt } = this._pending.add(this._begin());
-    this._owners.set(state, { user, seat, busy: false });
+    this._owners.set(state, { user, seat, expiresAt, busy: false, done: false });
     return { url, expiresAt };
   }
 
@@ -80,15 +80,23 @@ export class OwnerLogins {
    * Finish a login with what a user pasted. Whose it is comes before anything
    * is spent, so nobody can use up someone else's tries. A mistyped code keeps
    * the link (PendingLogins allows five); any other outcome ends it, because
-   * upstream has then redeemed the code.
+   * upstream has then redeemed the code. One that worked is remembered until the
+   * link would have lapsed, so pasting it again can be told it worked.
    * @param {string} user
    * @param {{ code: string, state: string }} paste
+   * @param {(seat: string) => boolean} owns whether the seat is still this
+   *   user's: it can change hands between the link and the paste
    * @returns {Promise<{ result: PasteResult, seat: string|null }>}
    */
-  async finish(user, { code, state }) {
+  async finish(user, { code, state }, owns) {
     const owner = this._owners.get(state);
-    if (!owner) return { result: 'lapsed', seat: null };
+    if (!owner || owner.expiresAt <= this._now()) return { result: 'lapsed', seat: null };
     if (owner.user !== user) return { result: 'not-yours', seat: null };
+    if (!owns(owner.seat)) {
+      this._drop(state);
+      return { result: 'not-yours', seat: null };
+    }
+    if (owner.done) return { result: 'repeat', seat: owner.seat };
     if (owner.busy) return { result: 'busy', seat: owner.seat };
     const pending = this._pending.use(state);
     if (!pending) {
@@ -104,7 +112,10 @@ export class OwnerLogins {
       // The server logs its own failures; the answer here is the same.
     }
     owner.busy = false;
-    if (result !== 'bad-code') this._drop(state);
+    if (result === 'ok') {
+      this._pending.done(state);
+      owner.done = true;
+    } else if (result !== 'bad-code') this._drop(state);
     return { result, seat: owner.seat };
   }
 }

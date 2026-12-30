@@ -813,17 +813,23 @@ async function serverCommand() {
   };
   // The same second half for the Telegram bot, where the link was made for one
   // seat: signing in as any other account saves nothing. Answers what happened
-  // rather than throwing, since the bot has a reply for each case.
-  hooks.finishSeatLogin = async (/** @type {import('./pending-logins.js').Login} */ pending, /** @type {string} */ code, /** @type {string} */ seat) => {
+  // rather than throwing, since the bot has a reply for each case. The seat is
+  // known from the start, so unlike the dashboard's login this one leaves by the
+  // seat's own routing, as all of that account's traffic does.
+  hooks.finishSeatLogin = async (/** @type {import('./pending-logins.js').Login} */ pending, /** @type {string} */ code, /** @type {string} */ seatId) => {
+    const account = accountManager.accounts.find(a => a.id === seatId);
+    if (!seatId || !account) return 'failed';
+    const seat = account.name;
+    const routing = account.routing || null;
     let creds;
     try {
-      creds = await completePastedCodeLogin(pending, code);
+      creds = await completePastedCodeLogin(pending, code, { routing });
     } catch (err) {
       console.error(`[TeamClaude] Telegram login for "${safeLine(seat, 64)}": the code was not accepted: ${safeLine(/** @type {Error} */ (err).message)}`);
       return 'bad-code';
     }
     try {
-      await upsertOAuthAccount(undefined, creds, 'telegram', null, false, { fatal: false, notify: false, expect: seat });
+      await upsertOAuthAccount(undefined, creds, 'telegram', routing, false, { fatal: false, notify: false, expect: seatId });
       await reloadAccounts();
       return 'ok';
     } catch (err) {
@@ -916,13 +922,17 @@ async function serverCommand() {
 
   // proxy.telegram, read here once. What keeps the bot from starting is a log
   // line: the proxy never depends on it.
+  hooks.telegramRunning = () => telegramBot !== null;
   const startTelegramBot = async () => {
     const settings = telegramConfig(config.proxy?.telegram);
     if (!settings.enabled) return;
     try {
       if (settings.problem) throw new Error(settings.problem);
-      const token = (await readFile(settings.tokenFile, 'utf8')).trim();
-      if (!token) throw new Error(`${settings.tokenFile} is empty`);
+      // The setting is never quoted: someone may have put the token itself in it.
+      const token = (await readFile(settings.tokenFile, 'utf8').catch(err => {
+        throw new Error(`the file in proxy.telegram.tokenFile cannot be read (${err.code || 'unreadable'})`);
+      })).trim();
+      if (!token) throw new Error('the file in proxy.telegram.tokenFile is empty');
       if (shuttingDown) return;
       telegramBot = new TelegramBot({
         api: new TelegramApi({ token, apiBase: settings.apiBase }),

@@ -159,6 +159,8 @@ export function linkText({ seat, url, until }) {
 export const TEXT = {
   done: 'Done. Your seat works again and your key is back on.',
   doneKeyOff: 'Done. Your seat works again. Your key is still off: an admin turned it off.',
+  /** @param {string} seat @param {string} other the seat that still pauses the key */
+  doneStillPaused: (seat, other) => `Done. ${escapeHtml(seat)} works again, but your key stays paused: ${escapeHtml(other)} needs a re-login too. Send /login for it.`,
   badCode: "Claude didn't accept that code. Copy it again and paste the whole thing.",
   /** @param {string} seat */
   wrongSeat: seat => `You signed in with a different Claude account, so nothing was saved. Sign in as ${escapeHtml(seat)} with this new link:`,

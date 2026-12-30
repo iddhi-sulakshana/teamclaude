@@ -68,20 +68,25 @@ test('seatPausedMessage names the seat and the way back', () => {
 
 const VIA_TELEGRAM = "Your Claude seat (bob@x) needs a re-login, so your key is paused. Send /login to the bot in the Telegram group; your key turns back on by itself once you've signed in.";
 
-test('with the bot on, a paused user is sent to Telegram, at the base gate and inside a tunnel', async () => {
+test('with the bot running, a paused user is sent to Telegram, at the base gate and inside a tunnel', async () => {
   assert.equal(seatPausedMessage('bob@x', true), VIA_TELEGRAM);
   const up = stubUpstream();
   const upPort = await listen(up);
   const am = gateFleet();
   am.accounts[1].status = 'error';
   const config = { proxy: { apiKey: 'shared-key', clientKeys: [{ name: 'bob', key: 'bob-key' }], telegram: { enabled: true } }, upstream: `http://127.0.0.1:${upPort}` };
-  const base = createProxyServer(am, config);
-  const tunnel = http.createServer(createProxyRequestListener({ accountManager: am, upstream: config.upstream, config, forcedClient: 'bob' }));
+  let running = true;
+  const hooks = { telegramRunning: () => running };
+  const base = createProxyServer(am, config, hooks);
+  const tunnel = http.createServer(createProxyRequestListener({ accountManager: am, upstream: config.upstream, config, hooks, forcedClient: 'bob' }));
   try {
     for (const [server, key] of [[base, 'bob-key'], [tunnel, null]]) {
-      const refused = await post(await listen(server), key);
-      assert.equal(refused.status, 403);
-      assert.equal((await refused.json()).error.message, VIA_TELEGRAM);
+      const port = await listen(server);
+      for (running of [true, false]) {
+        const refused = await post(port, key);
+        assert.equal(refused.status, 403);
+        assert.equal((await refused.json()).error.message, running ? VIA_TELEGRAM : seatPausedMessage('bob@x'), 'switched on is not enough: it has to have started');
+      }
     }
   } finally {
     for (const server of [base, tunnel, up]) { server.closeAllConnections?.(); server.close(); }

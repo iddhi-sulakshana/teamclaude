@@ -9,6 +9,7 @@
 // without replying to anything, and drops whatever is not for it unread by
 // anyone: never stored, never logged.
 
+import { providerOf } from './provider.js';
 import { safeLine } from './safe-text.js';
 import { seatPauseFor, userDisabled } from './server.js';
 import { TelegramError } from './telegram-api.js';
@@ -27,6 +28,7 @@ const STALE_MS = 5 * 60_000;
 const POLL_SECONDS = 50;
 const FIRST_WAIT_MS = 1000;
 const MAX_WAIT_MS = 60_000;
+const REPLY_TRIES = 4;
 
 const COMMANDS = {
   login: 'Get a sign-in link for your own Claude seat',
@@ -49,6 +51,14 @@ function pause(ms, signal) {
     signal.addEventListener('abort', done);
   });
 }
+
+/**
+ * Whether an account is a Claude subscription, the only kind a sign-in link can
+ * fix: not a Codex login, an API key or a third-party backend.
+ * @param {any} account
+ * @returns {boolean}
+ */
+const isClaudeSeat = account => account.type === 'oauth' && !account.upstream && providerOf(account) === 'anthropic';
 
 export class TelegramBot {
   /**
@@ -228,12 +238,22 @@ export class TelegramBot {
   // ── answers ────────────────────────────────────────────────
 
   /**
-   * A user's own seat: the one that needs a re-login, if they have several.
+   * The Claude seats that are a user's own.
+   * @param {string} user
+   * @returns {any[]}
+   */
+  _seatsOf(user) {
+    return this._getAccounts().filter(a => a.owner === user && isClaudeSeat(a));
+  }
+
+  /**
+   * The seat a user's commands are about: the one that needs a re-login, if
+   * they have several.
    * @param {string} user
    * @returns {any|null}
    */
   _seatOf(user) {
-    const seats = this._getAccounts().filter(a => a.owner === user);
+    const seats = this._seatsOf(user);
     return seats.find(a => a.status === 'error') || seats[0] || null;
   }
 
@@ -259,7 +279,9 @@ export class TelegramBot {
    */
   _link(user, seat) {
     if (!seat) return TEXT.noSeat;
-    const { url, expiresAt } = this._logins.start(user, seat.name);
+    // Every loaded account has one; without it nothing would tie the login to the seat.
+    if (!seat.id) return TEXT.failed;
+    const { url, expiresAt } = this._logins.start(user, seat.id);
     return linkText({ seat: seat.name, url, until: clock(expiresAt, this._now(), this._timeZone) });
   }
 
@@ -269,21 +291,28 @@ export class TelegramBot {
    * @param {(html: string) => Promise<void>} reply
    */
   async _finishLogin(user, paste, reply) {
-    const { result, seat: name } = await this._logins.finish(user, paste);
+    // Looked up anew each time: the seat may change hands while Claude answers.
+    const own = (/** @type {string|null} */ id) => this._seatsOf(user).find(a => a.id === id) || null;
+    const { result, seat: id } = await this._logins.finish(user, paste, seatId => own(seatId) !== null);
     if (result === 'busy') return;
     if (result === 'lapsed') { await reply(TEXT.lapsed); return; }
     if (result === 'not-yours') { await reply(TEXT.notYours); return; }
     if (result === 'bad-code') { await reply(TEXT.badCode); return; }
-    const seat = this._getAccounts().find(a => a.name === name);
-    if (result === 'wrong-seat' && seat) {
-      await reply(`${TEXT.wrongSeat(seat.name)}\n${this._link(user, seat)}`);
+    const seat = own(id);
+    if (result === 'wrong-seat') {
+      await reply(seat ? `${TEXT.wrongSeat(seat.name)}\n${this._link(user, seat)}` : TEXT.notYours);
       return;
     }
     // The seat's own word, not the login call's: this is what the key gates read.
-    if (result !== 'ok' || !seat || seat.status === 'error') { await reply(TEXT.failed); return; }
-    this._say(`"${safeLine(seat.name, 64)}" signed in again, by ${safeLine(user, 64)}`);
-    this._announced.delete(seat.name);
-    await reply(this._keyOf(user) === 'off' ? TEXT.doneKeyOff : TEXT.done);
+    if (result === 'failed' || !seat || seat.status === 'error') { await reply(TEXT.failed); return; }
+    if (result === 'ok') {
+      this._say(`"${safeLine(seat.name, 64)}" signed in again, by ${safeLine(user, 64)}`);
+      this._announced.delete(seat.name);
+    }
+    const proxy = this._getProxyConfig();
+    const stillDead = seatPauseFor(this._getAccounts(), proxy, user);
+    if (userDisabled(proxy, user)) await reply(TEXT.doneKeyOff);
+    else await reply(stillDead ? TEXT.doneStillPaused(seat.name, stillDead) : TEXT.done);
   }
 
   // ── dead seats ─────────────────────────────────────────────
@@ -293,7 +322,7 @@ export class TelegramBot {
     if (this._ticking) return;
     this._ticking = true;
     try {
-      for (const seat of this._getAccounts().filter(a => a.owner)) {
+      for (const seat of this._getAccounts().filter(a => a.owner && isClaudeSeat(a))) {
         if (seat.status === 'error') await this._announce(seat);
         else this._recovering(seat.name);
       }
@@ -338,9 +367,10 @@ export class TelegramBot {
   // ── sending ────────────────────────────────────────────────
 
   /**
-   * Post in the group, as a reply when `replyTo` is given. One more try when
-   * Telegram says how to go on: after the wait it asks for, or at the group's
-   * new id.
+   * Post in the group, as a reply when `replyTo` is given. A reply that does not
+   * get through is tried again a few times, waiting longer each time, because
+   * someone is waiting for it; an announcement has the next tick for that. A
+   * group that has moved is followed at once.
    * @param {string} html
    * @param {number} [replyTo]
    */
@@ -353,14 +383,21 @@ export class TelegramBot {
       link_preview_options: { is_disabled: true },
       ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
     });
-    try {
-      await post();
-    } catch (err) {
-      if (!(err instanceof TelegramError)) throw err;
-      if (err.migrateTo) this._moveTo(err.migrateTo);
-      else if (err.retryAfterMs && err.retryAfterMs <= MAX_WAIT_MS) await this._sleep(err.retryAfterMs, this._stop.signal);
-      else throw err;
-      await post();
+    const { signal } = this._stop;
+    let wait = FIRST_WAIT_MS;
+    for (let tries = 1; ; tries++) {
+      try {
+        await post();
+        break;
+      } catch (err) {
+        if (!(err instanceof TelegramError) || tries === REPLY_TRIES || signal.aborted) throw err;
+        if (err.migrateTo && err.migrateTo !== this._chatId) { this._moveTo(err.migrateTo); continue; }
+        const passing = err.code === null || err.code === 429 || err.code >= 500;
+        const pauseMs = err.retryAfterMs ?? wait;
+        if (!replyTo || !passing || pauseMs > MAX_WAIT_MS) throw err;
+        await this._sleep(pauseMs, signal);
+        wait *= 2;
+      }
     }
     this._failing.delete(replyTo ? 'answering' : 'announcing a seat');
   }
