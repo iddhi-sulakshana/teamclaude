@@ -15,7 +15,8 @@
     ],
     "sessionDetail": false,
     "mcp": "off",
-    "ask": { "enabled": false, "clients": ["bob"] }
+    "ask": { "enabled": false, "clients": ["bob"] },
+    "telegram": { "enabled": false, "tokenFile": "/etc/teamclaude/telegram-token", "chatId": 0 }
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,

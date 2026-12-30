@@ -50,6 +50,10 @@ import { ClientQuotaTracker } from './quota-attribution.js';
 import { buildForecast } from './forecast-payload.js';
 import { ForecastExplainer } from './forecast-explain.js';
 import { AskRunner, askConfig } from './ask.js';
+import { TelegramApi } from './telegram-api.js';
+import { TelegramBot } from './telegram-bot.js';
+import { telegramConfig } from './telegram-config.js';
+import { OwnerLogins } from './telegram-logins.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
@@ -368,6 +372,10 @@ async function serverCommand() {
   // soonest-resetting weekly window) instead of defaulting to the first one.
   accountManager.selectActiveAccount();
 
+  // The re-login bot (telegram-bot.js), once startTelegramBot has it running.
+  /** @type {TelegramBot|null} */
+  let telegramBot = null;
+
   // Periodically persist quota (and once more on shutdown) to the state file.
   const persistQuotaState = () =>
     saveState({
@@ -376,6 +384,9 @@ async function serverCommand() {
       usageDimensions: dimensionUsage.exportState(),
       quotaHistory: quotaHistory.exportState(),
       clientQuota: clientQuota.exportState(),
+      // Kept as it was while the bot is off, so switching it back on does not
+      // announce a dead seat a second time.
+      telegram: telegramBot ? telegramBot.exportState() : savedState?.telegram,
     })
       .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
   let quotaSaveInterval = null;
@@ -816,7 +827,10 @@ async function serverCommand() {
       await reloadAccounts();
       return 'ok';
     } catch (err) {
-      if (err instanceof WrongSeatError) return 'wrong-seat';
+      if (err instanceof WrongSeatError) {
+        console.log(`[TeamClaude] Telegram login for "${safeLine(seat, 64)}": another account signed in, so nothing was saved`);
+        return 'wrong-seat';
+      }
       console.error(`[TeamClaude] Telegram login for "${safeLine(seat, 64)}" failed: ${safeLine(/** @type {Error} */ (err).message)}`);
       return 'failed';
     }
@@ -900,6 +914,32 @@ async function serverCommand() {
   const asker = new AskRunner({ port, getConfig: () => config.proxy?.ask });
   hooks.ask = (/** @type {import('./ask.js').AskCall} */ call) => asker.ask(call);
 
+  // proxy.telegram, read here once. What keeps the bot from starting is a log
+  // line: the proxy never depends on it.
+  const startTelegramBot = async () => {
+    const settings = telegramConfig(config.proxy?.telegram);
+    if (!settings.enabled) return;
+    try {
+      if (settings.problem) throw new Error(settings.problem);
+      const token = (await readFile(settings.tokenFile, 'utf8')).trim();
+      if (!token) throw new Error(`${settings.tokenFile} is empty`);
+      if (shuttingDown) return;
+      telegramBot = new TelegramBot({
+        api: new TelegramApi({ token, apiBase: settings.apiBase }),
+        chatId: settings.chatId,
+        timeZone: settings.timeZone,
+        logins: new OwnerLogins({ begin: beginPastedCodeLogin, finish: hooks.finishSeatLogin }),
+        getAccounts: () => accountManager.accounts,
+        getProxyConfig: () => config.proxy,
+        getUsage: name => clientUsage.export()[name]?.windows,
+        saved: savedState?.telegram,
+      });
+      telegramBot.start();
+    } catch (err) {
+      console.error(`[TeamClaude] Telegram bot is off: ${safeLine(/** @type {Error} */ (err).message, 200)}`);
+    }
+  };
+
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost });
   // Catch bind-time errors (e.g. EADDRINUSE) only. Once the socket is bound we
   // remove this handler so a later runtime 'error' isn't misreported as a
@@ -912,6 +952,7 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    void startTelegramBot();
     // Announce an egress proxy, especially one inherited from the environment:
     // it changes where every upstream byte goes, and a value nobody typed here
     // should never be in force silently.
@@ -1021,6 +1062,7 @@ async function serverCommand() {
     if (!tui) console.log('\n[TeamClaude] Shutting down...');
     prober?.stop();
     warmer?.stop();
+    telegramBot?.stop();
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (historyInterval) clearInterval(historyInterval);

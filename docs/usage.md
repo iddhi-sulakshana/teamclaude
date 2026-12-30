@@ -359,6 +359,33 @@ Without web search, text inside the prompt cannot make Claude *do* anything, but
 "ask": { "enabled": true, "clients": ["phone"], "uid": 990, "gid": 990, "command": "/usr/local/bin/claude" }
 ```
 
+## Telegram bot
+
+A bot for a team's Telegram group, so that a seat that needs a re-login needs only its owner. When a seat with an [`owner`](configuration.md) stops working, the bot tags them in the group, and again once a day until it is fixed. They send `/login`, open the link, and paste the code Claude shows back into the group; the bot finishes the login and says when the seat works. It runs inside the server and is off by default.
+
+| Command | Answer |
+|---|---|
+| `/login` | A sign-in link for your own seat, good for 15 minutes and five pastes |
+| `/status` | Whether your seat works and whether your key is on |
+| `/usage` | Your own requests and tokens over the last 5 hours, the last 24 hours and this month |
+| `/limits` | What is left in the pool and when it first resets. Totals only, over the seats that can serve; Fable counts the seats that report a Fable window |
+
+Who can do what:
+
+- Only a seat's owner can get its link or finish its login, admins included; for anyone else's seat there is **Add account** on the dashboard.
+- Signing in as any other Claude account saves nothing and gets a new link. Everyone in the group sees the link and the code, but the code is useless without the verifier, which never leaves the server.
+- The bot answers in the one group you configure. Private chats, other groups and messages older than five minutes are ignored.
+- It reads every message in the group, because people paste a code without replying to anything. It acts on its commands, a login code or callback link, and the sign-in link from Claude's email, which people paste by mistake and which it asks them to delete. Everything else is dropped: never stored, never logged.
+
+To set it up:
+
+1. In Telegram, send `/newbot` to [@BotFather](https://t.me/BotFather) and put the token it gives you in a file only the server's user can read (`chmod 600`).
+2. Still in BotFather, send `/setprivacy`, pick the bot, and choose **Disable**, so it sees messages that are not replies to it. Do this before adding it to the group: a group it is already in keeps the old setting until it is removed and added again.
+3. Find the group's ID and each person's. Before you switch the bot on, add it to the group, have everyone say something there, and read `chat.id` and `from.id` from `https://api.telegram.org/bot<token>/getUpdates`.
+4. Set [`proxy.telegram`](configuration.md), a `telegramId` on each user in `proxy.clientKeys`, and an `owner` on each seat, then restart the server.
+
+People are matched by Telegram account ID, never by username, since a username can change hands. The IDs apply on a reload; the `telegram` block is read at start. When Telegram cannot be reached the bot keeps trying, up to a minute apart, and the proxy carries on without it. Its calls go straight to Telegram, not through `upstreamProxy`. Run one server per bot: Telegram lets only one read a bot's messages.
+
 ## Auto-update
 
 When TeamClaude is installed globally via npm, it self-updates in the background: it checks the npm registry at most once a day, and when a newer version is published it runs `npm install -g @karpeleslab/teamclaude@latest` and applies it on the next launch. The check runs after a `teamclaude run` session ends and when a headless server starts. In a headless server the install runs as a background child process, so the proxy keeps serving requests while npm works (a synchronous install used to stall it for the duration). A git checkout is never touched — update that with `git pull`. Run `teamclaude update` to update on demand.

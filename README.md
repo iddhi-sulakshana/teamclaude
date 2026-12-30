@@ -33,6 +33,7 @@ Already logged into Claude Code? `teamclaude import` takes its credentials inste
 - Paces requests onto a freshly switched account, so a herd of agents failing over at the same instant doesn't throttle it and cascade down the fleet.
 - TUI with quota bars, reset countdowns, activity log, and settings you can change while it runs, including adding and removing accounts.
 - Opt-in [ask endpoint](docs/usage.md#ask-endpoint): `POST` a question, get Claude's answer, for your own programs that have no Claude Code.
+- Opt-in [Telegram bot](docs/usage.md#telegram-bot) that tells a seat's owner when it needs a re-login and takes them through it in the group.
 - Opt-in MCP endpoint that hands the same control plane to Claude Code as tools, so an agent can read the fleet's quota or switch accounts from inside a session.
 - Catches hardcoded `api.anthropic.com` endpoints (the Claude Design MCP, for one) through a local MITM forward proxy, not only what `ANTHROPIC_BASE_URL` covers.
 - Holds the request open until quota resets instead of returning 429 when every account is spent, so an unattended run finishes on its own (`holdSeconds`, off by default).
