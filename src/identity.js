@@ -127,6 +127,24 @@ export function findUpsertTarget(accounts, incoming) {
   return accounts.findIndex(a => a.name === incoming.name && !distinctAccounts(a, incoming));
 }
 
+/** The account that signed in is not the seat its sign-in link was made for. */
+export class WrongSeatError extends Error {}
+
+/**
+ * Stop a login meant for one seat from saving any other account. Called inside
+ * the config update with what `findUpsertTarget` found, before a row changes:
+ * throwing there leaves the file as it was. Without an expected seat any
+ * account may sign in, as from the CLI or the dashboard's Add account.
+ * @param {any[]} accounts
+ * @param {number} idx the row the login would update, or -1 to add one
+ * @param {string|null} expect the seat's account name
+ */
+export function refuseOtherSeat(accounts, idx, expect) {
+  if (expect && accounts[idx]?.name !== expect) {
+    throw new WrongSeatError(`the account that signed in is not "${expect}"`);
+  }
+}
+
 /**
  * The entry to store at a `findUpsertTarget` hit: `incoming` over `prev`, with
  * two of the existing entry's fields pinned.

@@ -17,6 +17,8 @@ import {
   orgKey,
   matchAccounts,
   findUpsertTarget,
+  refuseOtherSeat,
+  WrongSeatError,
   updateAccountEntry,
   canUpsertOAuthAccount,
   isTokenRejection,
@@ -41,7 +43,7 @@ import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, PKG_NAME } from './updater.js';
 import { renderStatus, formatPercent } from './status-renderer.js';
-import { sanitizeText } from './safe-text.js';
+import { safeLine, sanitizeText } from './safe-text.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
 import { QuotaHistory, HISTORY_SAMPLE_MS } from './quota-history.js';
 import { ClientQuotaTracker } from './quota-attribution.js';
@@ -796,6 +798,27 @@ async function serverCommand() {
       return await upsertOAuthAccount(undefined, creds, 'dashboard', null, false, { fatal: false, notify: false });
     } catch (err) {
       throw new ConfigOpError(/** @type {Error} */ (err).message);
+    }
+  };
+  // The same second half for the Telegram bot, where the link was made for one
+  // seat: signing in as any other account saves nothing. Answers what happened
+  // rather than throwing, since the bot has a reply for each case.
+  hooks.finishSeatLogin = async (/** @type {import('./pending-logins.js').Login} */ pending, /** @type {string} */ code, /** @type {string} */ seat) => {
+    let creds;
+    try {
+      creds = await completePastedCodeLogin(pending, code);
+    } catch (err) {
+      console.error(`[TeamClaude] Telegram login for "${safeLine(seat, 64)}": the code was not accepted: ${safeLine(/** @type {Error} */ (err).message)}`);
+      return 'bad-code';
+    }
+    try {
+      await upsertOAuthAccount(undefined, creds, 'telegram', null, false, { fatal: false, notify: false, expect: seat });
+      await reloadAccounts();
+      return 'ok';
+    } catch (err) {
+      if (err instanceof WrongSeatError) return 'wrong-seat';
+      console.error(`[TeamClaude] Telegram login for "${safeLine(seat, 64)}" failed: ${safeLine(/** @type {Error} */ (err).message)}`);
+      return 'failed';
     }
   };
 
@@ -2754,13 +2777,13 @@ function orgLabel(a) {
  * @param {boolean} [storeRouting] - false when `routing` was borrowed from the
  * existing entry rather than given with --routing: used, never written. True
  * with a null `routing` is `--routing none`: the entry's routing is cleared.
- * @param {{ fatal?: boolean, notify?: boolean }} [opts] The CLI exits on an
+ * @param {{ fatal?: boolean, notify?: boolean, expect?: string|null }} [opts] The CLI exits on an
  *   unidentifiable account and pokes a running server afterwards. The TUI's
  *   login runs INSIDE that server: it must survive a failed login (`fatal:
  *   false` throws instead) and reloads itself rather than over HTTP.
  * @returns {Promise<{ action: 'updated' | 'added', name: string }>}
  */
-async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true } = {}) {
+async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, expect = null } = {}) {
   // Fetch profile to auto-name and deduplicate by account+org identity. A
   // credentials file is routinely past its access token's hour while its
   // refresh token is still good, so a stale token is renewed first and the
@@ -2833,6 +2856,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
     const idx = findUpsertTarget(config.accounts, account);
+    refuseOtherSeat(config.accounts, idx, expect);
 
     if (idx >= 0) {
       // Same account+org: refresh credentials and org info, but keep the existing
